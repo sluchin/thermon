@@ -9,6 +9,9 @@ package jp.thermon.core
 /** DynamoDB が測定値を残す期間 (s): 30 日. これより古い測定値は, もう取り出せない. */
 private const val RETENTION_SECONDS = 30L * 24L * 3600L
 
+/** AWS から 1 回に取り出す範囲 (s): 6 時間. 範囲が長くても, メモリに載せる件数を抑え, 取り出した分から保存する. */
+const val SYNC_CHUNK_SECONDS = 6L * 3600L
+
 /** 値が変わらなくても, 測定値を 1 点は保存する間隔 (s): 1 時間. */
 const val HEARTBEAT_SECONDS = 3600L
 
@@ -99,8 +102,10 @@ private fun isWorthStoring(
 /**
  * AWS の新しい測定値を取り出して, 変化があったものを端末に保存する.
  *
- * 最後に保存した時刻の次の秒から取り出す (1 件もなければ, DynamoDB が残す 30 日前から). 1 時間に 1 点は
- * 保存するので, 取り出す範囲は, 通常 1 時間ほどに収まる. 取り出しに失敗したときは, 例外をそのまま伝える.
+ * 最後に保存した時刻の次の秒から取り出す (1 件もなければ, DynamoDB が残す 30 日前から). 範囲は
+ * [SYNC_CHUNK_SECONDS] ごとに分けて, 1 つ取り出すたびに保存する. 長い間, 開いていなくても,
+ * メモリを使い切らない. 途中で失敗したり止められたりしても, 保存した所から, 次に続きを取り出せる.
+ * 取り出しに失敗したときは, 例外をそのまま伝える.
  *
  * @param remote AWS の測定値を取り出す入り口
  * @param store 端末の保存先
@@ -114,10 +119,22 @@ suspend fun syncReadings(
     node: String,
     nowTs: Long,
 ): SyncResult {
-    val last = store.latest(node)
-    val fromTs = maxOf((last?.ts ?: 0L) + 1L, nowTs - RETENTION_SECONDS)
-    val fetched = remote.range(node, fromTs, Long.MAX_VALUE).sortedBy { it.ts }
-    val selected = selectToStore(fetched, last)
-    store.append(selected)
-    return SyncResult(selected.size, fetched.lastOrNull())
+    var last = store.latest(node)
+    var from = maxOf((last?.ts ?: 0L) + 1L, nowTs - RETENTION_SECONDS)
+    var stored = 0
+    var latest: Reading? = null
+    var finished = false
+    while (!finished) {
+        // 最後の範囲は, 現在より先も含める (終わりを決めない).
+        finished = nowTs - from < SYNC_CHUNK_SECONDS
+        val to = if (finished) Long.MAX_VALUE else from + SYNC_CHUNK_SECONDS - 1L
+        val fetched = remote.range(node, from, to).sortedBy { it.ts }
+        val selected = selectToStore(fetched, last)
+        store.append(selected)
+        stored += selected.size
+        last = selected.lastOrNull() ?: last
+        latest = fetched.lastOrNull() ?: latest
+        from = to + 1L
+    }
+    return SyncResult(stored, latest)
 }

@@ -46,15 +46,21 @@ class FakeStore(
 /**
  * 試験用の AWS の入り口 (取り出しの引数を記録する).
  *
- * @property readings [range] が返す測定値
+ * @property readings 持っている測定値 ([range] は, 範囲に入るものを返す)
  * @property failure 取り出しで投げる例外 (null なら投げない)
  */
 class FakeRemote(
     private val readings: List<Reading>,
     private val failure: Exception? = null,
 ) : ReadingsRepository {
-    /** [range] に渡された引数 (機器, 開始, 終了). */
-    var rangeArgs: Triple<String, Long, Long>? = null
+    /** [range] に渡された引数 (機器, 開始, 終了) を, 呼ばれた順に並べたもの. */
+    val calls = mutableListOf<Triple<String, Long, Long>>()
+
+    /** [range] に最後に渡された引数. */
+    val rangeArgs: Triple<String, Long, Long>? get() = calls.lastOrNull()
+
+    /** [range] が返した測定値の件数が, 最も多かった呼び出しの件数. */
+    var maxReturned = 0
 
     override suspend fun range(
         node: String,
@@ -62,8 +68,10 @@ class FakeRemote(
         toTs: Long,
     ): List<Reading> {
         failure?.let { throw it }
-        rangeArgs = Triple(node, fromTs, toTs)
-        return readings
+        calls.add(Triple(node, fromTs, toTs))
+        val found = readings.filter { it.ts in fromTs..toTs }
+        maxReturned = maxOf(maxReturned, found.size)
+        return found
     }
 
     override suspend fun latest(node: String): Reading? = readings.lastOrNull()
@@ -148,7 +156,8 @@ class ReadingStoreTest {
 
             val result = syncReadings(remote, store, NODE, NOW)
 
-            assertEquals(Triple(NODE, NOW - DAYS_30, Long.MAX_VALUE), remote.rangeArgs)
+            assertEquals(NOW - DAYS_30, remote.calls.first().second)
+            assertEquals(Long.MAX_VALUE, remote.rangeArgs?.third)
             assertEquals(listOf(NOW - 100, NOW - 10), store.items.map { it.ts })
             assertEquals(2, result.stored)
             assertEquals(NOW - 10, result.latest?.ts)
@@ -179,7 +188,7 @@ class ReadingStoreTest {
 
             val result = syncReadings(remote, store, NODE, NOW)
 
-            assertEquals(Triple(NODE, NOW - DAYS_30, Long.MAX_VALUE), remote.rangeArgs)
+            assertEquals(NOW - DAYS_30, remote.calls.first().second)
             assertEquals(0, result.stored)
             assertNull(result.latest)
         }
@@ -203,4 +212,92 @@ class ReadingStoreTest {
             assertEquals("boom", error.message)
             assertEquals(emptyList(), store.items)
         }
+
+    /** 長い範囲は, 一定の長さに分けて取り出す. 範囲はすきまも重なりもなく続き, 1 回に取り出す件数は, 1 範囲の分だけ. */
+    @Test
+    fun syncFetchesInChunks() =
+        runTest {
+            // 10 秒ごとの, 値が変わり続ける測定値を, 2 日ぶん.
+            val readings = (0 until 17_280).map { sample(NOW - DAYS_2 + it * 10L, 20.0 + it) }
+            val remote = FakeRemote(readings)
+            val store = FakeStore(mutableListOf(sample(NOW - DAYS_2 - 1, 0.0)))
+
+            val result = syncReadings(remote, store, NODE, NOW)
+
+            assertEquals(readings.size, result.stored)
+            assertEquals(readings.last(), result.latest)
+            // 範囲は, 続けて並び, 最後だけ終わりを決めない.
+            val calls = remote.calls
+            assertEquals(NOW - DAYS_2, calls.first().second)
+            calls.zipWithNext { a, b -> assertEquals(a.third + 1L, b.second) }
+            calls
+                .dropLast(
+                    1,
+                ).forEach { assertEquals(SYNC_CHUNK_SECONDS, it.third - it.second + 1L) }
+            assertEquals(Long.MAX_VALUE, calls.last().third)
+            // 1 回に取り出した件数は, 1 範囲の分 (6 時間 = 2,160 件) を超えない.
+            assertEquals(true, remote.maxReturned <= SYNC_CHUNK_SECONDS / 10L)
+        }
+
+    /** 途中で失敗しても, それまでに取り出した範囲は保存している. 次は, 保存した所から続ける. */
+    @Test
+    fun syncKeepsProgressWhenAChunkFails() =
+        runTest {
+            val readings = (0 until 5_000).map { sample(NOW - DAYS_2 + it * 20L, 20.0 + it) }
+            val flaky = FailingAfter(FakeRemote(readings), 2)
+            // 保存した最後が, 測定値の直前なので, 最初の範囲から, 測定値がある.
+            val store = FakeStore(mutableListOf(sample(NOW - DAYS_2 - 1, 0.0)))
+
+            assertFailsWith<IllegalStateException> { syncReadings(flaky, store, NODE, NOW) }
+
+            // 2 範囲 (12 時間 = 2,160 件) は, 保存した (初めからあった 1 件を除く).
+            assertEquals(2 * SYNC_CHUNK_SECONDS / 20L + 1L, store.items.size.toLong())
+            val resumed = FakeRemote(readings)
+            syncReadings(resumed, store, NODE, NOW)
+            assertEquals(readings.size + 1, store.items.size)
+            // 続きは, 保存した最後の次の秒から.
+            val savedIndex = (2 * SYNC_CHUNK_SECONDS / 20L).toInt() - 1
+            assertEquals(readings[savedIndex].ts + 1L, resumed.calls.first().second)
+        }
+
+    /** 最後の範囲に測定値がなくても, 前の範囲の最新の測定値を返す. */
+    @Test
+    fun syncKeepsTheLatestOfAnEarlierChunk() =
+        runTest {
+            val early = sample(NOW - DAYS_2 + 10, 20.0)
+            val remote = FakeRemote(listOf(early))
+
+            val result = syncReadings(remote, FakeStore(), NODE, NOW)
+
+            assertEquals(early, result.latest)
+            assertEquals(1, result.stored)
+        }
+}
+
+/** 試験の 2 日の秒数. */
+private const val DAYS_2 = 2L * 24L * 3600L
+
+/**
+ * 試験用の AWS の入り口 (呼び出しが [okCalls] 回を超えたら, 失敗する).
+ *
+ * @property inner 本物の代わりの入り口
+ * @property okCalls 成功する回数
+ */
+class FailingAfter(
+    private val inner: FakeRemote,
+    private val okCalls: Int,
+) : ReadingsRepository {
+    private var count = 0
+
+    override suspend fun range(
+        node: String,
+        fromTs: Long,
+        toTs: Long,
+    ): List<Reading> {
+        count += 1
+        check(count <= okCalls) { "boom" }
+        return inner.range(node, fromTs, toTs)
+    }
+
+    override suspend fun latest(node: String): Reading? = inner.latest(node)
 }
