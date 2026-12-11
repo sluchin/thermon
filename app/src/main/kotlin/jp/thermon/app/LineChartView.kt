@@ -35,8 +35,11 @@ private const val GRID_WIDTH_DP = 1f
 /** 点が 1 つだけの線の部分を描く円の半径 (dp). */
 private const val POINT_RADIUS_DP = 3f
 
-/** 縦軸の目盛りの文字を置く, 左の余白 (dp). */
+/** 縦軸の目盛りの文字を置く, 左の余白の最小値 (dp). 目盛りの文字が長いときは, 文字に合わせて広げる. */
 private const val PADDING_LEFT_DP = 44f
+
+/** 左の余白を決めるために, 目盛りの文字の幅を測る見本の値 (最も長い値の例). */
+private const val WIDEST_VALUE = "-1000.0"
 
 /** 右の余白 (dp). */
 private const val PADDING_RIGHT_DP = 8f
@@ -234,26 +237,19 @@ class LineChartView
         }
 
         /**
-         * 大きさが決まったら, グラフを描く範囲を求める (描くたびに, オブジェクトを作らないため).
+         * グラフを描く範囲を求める. 左の余白は, 縦軸の目盛りの文字 (値と単位) が入る幅にする.
          *
-         * @param w 幅
-         * @param h 高さ
-         * @param oldw 前の幅
-         * @param oldh 前の高さ
+         * 単位と大きさが決まっていないと測れないので, 描くたびに求める.
          */
-        override fun onSizeChanged(
-            w: Int,
-            h: Int,
-            oldw: Int,
-            oldh: Int,
-        ) {
-            super.onSizeChanged(w, h, oldw, oldh)
+        private fun updatePlot() {
+            val labelWidth =
+                textPaint.measureText(label(WIDEST_VALUE.toDouble())) + TEXT_GAP_DP * density
             plot =
                 Plot(
-                    left = PADDING_LEFT_DP * density,
+                    left = maxOf(PADDING_LEFT_DP * density, labelWidth),
                     top = PADDING_TOP_DP * density,
-                    right = w - PADDING_RIGHT_DP * density,
-                    bottom = h - PADDING_BOTTOM_DP * density,
+                    right = width - PADDING_RIGHT_DP * density,
+                    bottom = height - PADDING_BOTTOM_DP * density,
                 )
         }
 
@@ -264,6 +260,7 @@ class LineChartView
          */
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            updatePlot()
             textPaint.textAlign = Paint.Align.LEFT
             canvas.drawText(title, 0f, TITLE_BASELINE_DP * density, textPaint)
             for (i in 0 until GRID_LINES) {
