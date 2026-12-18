@@ -63,6 +63,9 @@ class MainActivity : Activity() {
     private var dates: Pair<LocalDate, LocalDate>? = null
     private var loadJob: Job? = null
 
+    /** 取り出しの世代 (画面のスレッドだけで, 読み書きする). */
+    private var generation = 0
+
     /**
      * 画面を作って, 測定値を取り出して表示する.
      *
@@ -164,7 +167,13 @@ class MainActivity : Activity() {
             val nowTs = System.currentTimeMillis() / MILLIS_PER_SECOND
             val window = currentWindow(nowTs)
             rangeBar?.show(preset)
-            loadJob?.cancel()
+            // 止める処理は, 通信の後始末を, 呼んだスレッドで行うので, 画面のスレッドでは呼ばない
+            val old = loadJob
+            if (old != null) {
+                scope.launch { old.cancel() }
+            }
+            generation += 1
+            val current = generation
             view.showLoading()
             loadJob =
                 scope.launch {
@@ -178,7 +187,7 @@ class MainActivity : Activity() {
                         }
                     }
                     ensureActive()
-                    show(view, loaded)
+                    show(view, loaded, current)
                     // AWS の新しい測定値を, 機器ごとに並べて取り出して, 取り出せたものから表示を更新する
                     coroutineScope {
                         for (node in nodes) {
@@ -203,7 +212,7 @@ class MainActivity : Activity() {
                                         loaded[node] = result
                                         loaded.toMap()
                                     }
-                                show(view, shown)
+                                show(view, shown, current)
                             }
                         }
                     }
@@ -216,12 +225,18 @@ class MainActivity : Activity() {
      *
      * @param view 表示する部品
      * @param shown 機器の識別子ごとの結果
+     * @param current 取り出しの世代 (範囲を選び直したあとの、古い結果は表示しない)
      */
     private fun show(
         view: ChartsPanel,
         shown: Map<String, Result<NodeSnapshot>>,
+        current: Int,
     ) {
-        runOnUiThread { view.show(shown.toMap(), ZoneId.systemDefault()) }
+        runOnUiThread {
+            if (current == generation) {
+                view.show(shown.toMap(), ZoneId.systemDefault())
+            }
+        }
     }
 
     /**
@@ -240,7 +255,7 @@ class MainActivity : Activity() {
 
     /** 画面を閉じるときに, 取り出し中の処理を止める. */
     override fun onDestroy() {
-        scope.cancel()
+        Thread { scope.cancel() }.start()
         super.onDestroy()
     }
 }
